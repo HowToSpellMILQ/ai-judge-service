@@ -161,7 +161,8 @@ def judge():
     # 2015 HttpService can't send headers, so the password may come in the body instead
     sent = request.headers.get("X-Game-Secret") or str(data.get("secret", ""))
     if not GAME_SECRET or not hmac.compare_digest(sent, GAME_SECRET):
-        return jsonify(error="forbidden"), 403
+        # 401 (not 403) so the game can tell "wrong password" apart from a host/firewall block
+        return jsonify(error="wrong secret"), 401
 
     question = str(data.get("question", ""))[:200]
     answers = data.get("answers") or {}
