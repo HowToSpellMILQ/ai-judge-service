@@ -20,7 +20,7 @@ import unicodedata
 from flask import Flask, jsonify, request
 from groq import Groq
 
-GAME_SECRET = os.environ.get("GAME_SECRET", "")
+GAME_SECRET = os.environ.get("GAME_SECRET", "").strip()  # ignore stray spaces / line breaks
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 MAX_PLAYERS = 12
 MAX_ANSWER_LEN = 120
@@ -154,13 +154,46 @@ def shorten(text, limit):
     return text[:limit].rsplit(" ", 1)[0].rstrip(",;:-") + "..."
 
 
+def read_body(req):
+    """Read the game's JSON even if old Roblox sends latin-1 letters (s, g, i with accents) or control characters.
+    Returns None if it really can't be read (so it is never mistaken for a wrong password)."""
+    raw = req.get_data() or b""
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    try:
+        data = json.loads(text, strict=False)  # strict=False allows control characters inside strings
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def secret_ok(req, data):
+    sent = (req.headers.get("X-Game-Secret") or str(data.get("secret", ""))).strip()
+    return bool(GAME_SECRET) and hmac.compare_digest(sent.encode(), GAME_SECRET.encode())
+
+
+@app.post("/check")
+def check():
+    """Lets the game verify its password. No AI call, so no tokens are used."""
+    data = read_body(request)
+    if data is None:
+        return jsonify(ok=False, reason="unreadable request"), 400
+    if not secret_ok(request, data):
+        return jsonify(ok=False, reason="wrong GameSecret"), 401
+    return jsonify(ok=True)
+
+
 @app.post("/judge")
 def judge():
-    # force=True: old Roblox may not send a JSON content type
-    data = request.get_json(force=True, silent=True) or {}
+    data = read_body(request)
+    if data is None:  # garbled request: NOT a password problem
+        return jsonify(error="unreadable request"), 400
     # 2015 HttpService can't send headers, so the password may come in the body instead
-    sent = request.headers.get("X-Game-Secret") or str(data.get("secret", ""))
-    if not GAME_SECRET or not hmac.compare_digest(sent, GAME_SECRET):
+    if not secret_ok(request, data):
         # 401 (not 403) so the game can tell "wrong password" apart from a host/firewall block
         return jsonify(error="wrong secret"), 401
 
@@ -168,7 +201,9 @@ def judge():
     answers = data.get("answers") or {}
     if not question or not isinstance(answers, dict) or not answers or len(answers) > MAX_PLAYERS:
         return jsonify(error="bad request"), 400
-    players = {str(name)[:32]: str(text)[:MAX_ANSWER_LEN] for name, text in answers.items()}
+    def clean(t):
+        return "".join(ch for ch in str(t) if ch >= " " or ch == "\n").strip()
+    players = {clean(name)[:32]: clean(text)[:MAX_ANSWER_LEN] for name, text in answers.items()}
     try:
         eliminate = int(data.get("eliminate", 1))
     except (TypeError, ValueError):
